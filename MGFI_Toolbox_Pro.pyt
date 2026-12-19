@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
-from __future__ import division
-from __future__ import unicode_literals
+# ArcGIS Pro (Python 3) edition of MGFItoolbox.
+# Tested target: ArcGIS Pro 3.x (arcgispro-py3 environment: Python 3.9+, NumPy, SciPy,
+# Spatial Analyst extension required).
 import arcpy
 import numpy as np
 import os
 import io
 import time
-from arcpy.sa import *
+from arcpy.sa import Fill, FlowDirection, FlowAccumulation, Slope
 from scipy import ndimage
 from scipy.ndimage import convolve
 from collections import deque
 
 # ==============================================================================
-#  Modified Geomorphic Flood Index (MGFI) Toolbox
+#  Modified Geomorphic Flood Index (MGFI) Toolbox  -  ArcGIS Pro edition
 #  Channel index modes: Channel_ASk (slope-angle) or Channel_GFI20 (hydraulic gradient, default).
 #  Reference: Manfreda et al. (2017), Advances in Geosciences, 44, 9-19.
 # ==============================================================================
@@ -528,21 +529,33 @@ class GeomorphicFloodArea(object):
         cell_size     = ref_raster.meanCellWidth
         lower_left    = arcpy.Point(ref_raster.extent.XMin, ref_raster.extent.YMin)
         spatial_ref   = ref_raster.spatialReference
-        cell_size_str = str(int(round(cell_size)))
+        cell_size_str = repr(float(cell_size))
         cell_area     = cell_size * cell_size
+
+        def _define_crs(path):
+            # ArcGIS Pro may already stamp the output CRS from arcpy.env.outputCoordinateSystem;
+            # a second DefineProjection is then redundant and must not abort the run.
+            try:
+                arcpy.management.DefineProjection(path, spatial_ref)
+            except arcpy.ExecuteError:
+                messages.addWarningMessage(
+                    "  DefineProjection skipped for {}: {}".format(path, arcpy.GetMessages(2))
+                )
 
         def save_raster_float(arr, path):
             clean = np.where(np.isnan(arr.astype(np.float64)), -9999.0, arr).astype(np.float32)
             r = arcpy.NumPyArrayToRaster(clean, lower_left, cell_size, cell_size, -9999.0)
             r.save(path)
-            arcpy.DefineProjection_management(path, spatial_ref)
+            del r
+            _define_crs(path)
 
         def save_raster_int(arr, path, nodata=-9999):
             r = arcpy.NumPyArrayToRaster(
                 arr.astype(np.int16), lower_left, cell_size, cell_size, nodata
             )
             r.save(path)
-            arcpy.DefineProjection_management(path, spatial_ref)
+            del r
+            _define_crs(path)
 
         arcpy.env.snapRaster = dem_in
         arcpy.env.extent     = dem_in
@@ -799,7 +812,7 @@ class GeomorphicFloodArea(object):
                 weight_raster_path = os.path.join(scratch, "gfa_weight_{}".format(TAG[variant]))
                 weight_raster = arcpy.NumPyArrayToRaster(weight_arr, lower_left, cell_size, cell_size, 0.0)
                 weight_raster.save(weight_raster_path)
-                arcpy.DefineProjection_management(weight_raster_path, spatial_ref)
+                _define_crs(weight_raster_path)
                 FlowAccumulation(fdir_raster, weight_raster_path, data_type="INTEGER").save(fa_path)
                 messages.addMessage("  FlowAcc [{}]: weighted by Pe/P (INTEGER)".format(LABEL[variant]))
 
@@ -1482,7 +1495,7 @@ class GeomorphicFloodArea(object):
             fb_bin  = np.where(np.isfinite(fb), fb, 0).astype(np.int32)
             struct8 = np.ones((3, 3), dtype=int)
             labelled, n_lab = ndimage.label(fb_bin, structure=struct8)
-            sizes   = ndimage.sum(fb_bin, labelled, range(n_lab + 1))
+            sizes   = ndimage.sum(fb_bin, labelled, np.arange(n_lab + 1))
             cleaned = np.zeros((nrows, ncols), dtype=np.float32)
             for lbl in np.where(sizes >= 8)[0]:
                 cleaned[labelled == lbl] = 1.0
@@ -1497,27 +1510,25 @@ class GeomorphicFloodArea(object):
                     np.isfinite(gfi_arr), (gfi_arr >= threshold).astype(np.float32), 0.0
                 )
                 pred_arr[np.isnan(dem_arr)] = 0.0
-                tmp_path = os.path.join(out_folder, "_tmp_pt_check.tif")
-                save_raster_float(pred_arr, tmp_path)
 
+                # Cell lookup straight from the array grid (same cell GetCellValue would hit).
+                x_min = lower_left.X
+                y_max = lower_left.Y + nrows * cell_size
                 n_hit = n_total = 0
-                with arcpy.da.SearchCursor(pts_shp, ["SHAPE@XY"]) as cur:
+                # spatial_reference reprojects points to the DEM CRS on the fly.
+                with arcpy.da.SearchCursor(
+                    pts_shp, ["SHAPE@XY"], spatial_reference=spatial_ref
+                ) as cur:
                     for row in cur:
+                        if row[0] is None:
+                            continue
                         xp, yp = row[0]
-                        try:
-                            cell_str = arcpy.management.GetCellValue(
-                                tmp_path, "{} {}".format(xp, yp)
-                            ).getOutput(0)
-                            n_total += 1
-                            if cell_str not in ("NoData", "", None):
-                                val = float(cell_str)
-                                if val > 0:
-                                    n_hit += 1
-                        except Exception:
-                            pass
+                        n_total += 1
+                        col = int(np.floor((xp - x_min) / cell_size))
+                        rw  = int(np.floor((y_max - yp) / cell_size))
+                        if 0 <= rw < nrows and 0 <= col < ncols and pred_arr[rw, col] > 0:
+                            n_hit += 1
 
-                if arcpy.Exists(tmp_path):
-                    arcpy.Delete_management(tmp_path)
                 if n_total > 0:
                     return float(n_hit) / n_total, n_hit
             except Exception as ex:
@@ -1941,7 +1952,7 @@ class GeomorphicFloodArea(object):
                         }
                         csv_rows.append(_row)
                     if csv_rows:
-                        with open(csv_path, "wb") as f:
+                        with open(csv_path, "w", newline="", encoding="utf-8") as f:
                             writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
                             writer.writeheader()
                             writer.writerows(csv_rows)
@@ -1983,7 +1994,7 @@ class GeomorphicFloodArea(object):
                         out_folder, "{}{}_roc_{}.csv".format(out_prefix, tag_sfx, ver)
                     )
                     try:
-                        with open(csv_roc_path, "wb") as f:
+                        with open(csv_roc_path, "w", newline="", encoding="utf-8") as f:
                             w = _csv.writer(f)
                             w.writerow(["threshold_norm", "threshold_orig", "fpr", "tpr"])
                             for tn, to, fp, tp in zip(
